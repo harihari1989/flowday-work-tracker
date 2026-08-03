@@ -14,6 +14,7 @@ data class PlanStep(
     val title: String,
     val minutes: Int,
     val done: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis(),
 )
 
 data class PlanTask(
@@ -25,6 +26,7 @@ data class PlanTask(
     val kind: TaskKind,
     val lane: String,
     val steps: List<PlanStep>,
+    val updatedAt: Long = System.currentTimeMillis(),
 ) {
     val progress: Int get() = if (steps.isEmpty()) 0 else steps.count { it.done } * 100 / steps.size
     val openMinutes: Int get() = steps.filterNot { it.done }.sumOf { it.minutes }
@@ -93,16 +95,22 @@ class TaskRepository(context: Context) {
 
     fun load(): List<PlanTask> {
         val encoded = preferences.getString("tasks", null) ?: return starterTasks()
-        return runCatching {
-            val array = JSONArray(encoded)
-            List(array.length()) { index -> array.getJSONObject(index).toTask() }
-        }.getOrElse { starterTasks() }
+        return runCatching { TaskCodec.decode(encoded) }.getOrElse { starterTasks() }
     }
 
     fun save(tasks: List<PlanTask>) {
-        val array = JSONArray()
-        tasks.forEach { array.put(it.toJson()) }
-        preferences.edit().putString("tasks", array.toString()).apply()
+        preferences.edit().putString("tasks", TaskCodec.encode(tasks)).apply()
+    }
+}
+
+object TaskCodec {
+    fun encode(tasks: List<PlanTask>): String = JSONArray().apply {
+        tasks.forEach { put(it.toJson()) }
+    }.toString()
+
+    fun decode(encoded: String): List<PlanTask> {
+        val array = JSONArray(encoded)
+        return List(array.length()) { index -> array.getJSONObject(index).toTask() }
     }
 
     private fun PlanTask.toJson() = JSONObject().apply {
@@ -113,12 +121,14 @@ class TaskRepository(context: Context) {
         put("when", whenLabel)
         put("kind", kind.name)
         put("lane", lane)
+        put("updatedAt", updatedAt)
         put("steps", JSONArray().apply {
             steps.forEach { step -> put(JSONObject().apply {
                 put("id", step.id)
                 put("title", step.title)
                 put("minutes", step.minutes)
                 put("done", step.done)
+                put("updatedAt", step.updatedAt)
             }) }
         })
     }
@@ -135,10 +145,58 @@ class TaskRepository(context: Context) {
             lane = getString("lane"),
             steps = List(stepArray.length()) { index ->
                 stepArray.getJSONObject(index).run {
-                    PlanStep(getString("id"), getString("title"), getInt("minutes"), getBoolean("done"))
+                    PlanStep(
+                        id = getString("id"),
+                        title = getString("title"),
+                        minutes = getInt("minutes"),
+                        done = getBoolean("done"),
+                        updatedAt = optLong("updatedAt", 0L),
+                    )
                 }
             },
+            updatedAt = optLong("updatedAt", 0L),
         )
+    }
+}
+
+/** Deterministic union used by both peers, so neither phone overwrites the other's plan. */
+object PeerMerge {
+    fun merge(local: List<PlanTask>, remote: List<PlanTask>): List<PlanTask> {
+        val tasks = linkedMapOf<String, PlanTask>()
+        (local + remote).forEach { incoming ->
+            val present = tasks[incoming.id]
+            if (present == null) {
+                tasks[incoming.id] = incoming
+            } else {
+                val base = newer(present, incoming)
+                tasks[incoming.id] = base.copy(
+                    steps = mergeSteps(present.steps, incoming.steps, base.steps),
+                    updatedAt = maxOf(present.updatedAt, incoming.updatedAt),
+                )
+            }
+        }
+        return tasks.values.sortedWith(compareByDescending<PlanTask> { it.updatedAt }.thenBy { it.id })
+    }
+
+    private fun mergeSteps(local: List<PlanStep>, remote: List<PlanStep>, preferredOrder: List<PlanStep>): List<PlanStep> {
+        val steps = linkedMapOf<String, PlanStep>()
+        (local + remote).forEach { incoming ->
+            val present = steps[incoming.id]
+            steps[incoming.id] = if (present == null) incoming else newer(present, incoming)
+        }
+        val positions = preferredOrder.mapIndexed { index, step -> step.id to index }.toMap()
+        return steps.values.sortedWith(compareBy<PlanStep> { positions[it.id] ?: Int.MAX_VALUE }.thenBy { it.id })
+    }
+
+    private fun <T> newer(left: T, right: T): T where T : Any {
+        val leftTime = when (left) { is PlanTask -> left.updatedAt; is PlanStep -> left.updatedAt; else -> 0L }
+        val rightTime = when (right) { is PlanTask -> right.updatedAt; is PlanStep -> right.updatedAt; else -> 0L }
+        return when {
+            leftTime > rightTime -> left
+            rightTime > leftTime -> right
+            left.toString() >= right.toString() -> left
+            else -> right
+        }
     }
 }
 

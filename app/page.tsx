@@ -20,35 +20,27 @@ import {
   Route,
   Send,
   Settings,
+  ShieldCheck,
+  Share2,
   Sparkles,
   Square,
   UserRound,
+  Wifi,
   X,
   Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  createSyncCapsule,
+  mergeTasks,
+  openSyncCapsule,
+  type Area,
+  type Horizon,
+  type SyncStep as Step,
+  type SyncTask as Task,
+} from "./local-sync";
 
-type Area = "work" | "personal";
-type Horizon = "day" | "week" | "month" | "year";
 type View = "plan" | "pipeline" | "insights";
-
-type Step = {
-  id: string;
-  title: string;
-  done: boolean;
-  minutes: number;
-};
-
-type Task = {
-  id: string;
-  title: string;
-  area: Area;
-  horizon: Horizon;
-  when: string;
-  kind: "focus" | "errand" | "admin" | "routine";
-  lane: string;
-  steps: Step[];
-};
 
 const STARTER_TASKS: Task[] = [
   {
@@ -202,7 +194,8 @@ function makeSteps(title: string, area: Area): Step[] {
     ];
   }
 
-  return pieces.map(([stepTitle, minutes]) => ({ id: uid("step"), title: stepTitle, done: false, minutes }));
+  const updatedAt = Date.now();
+  return pieces.map(([stepTitle, minutes]) => ({ id: uid("step"), title: stepTitle, done: false, minutes, updatedAt }));
 }
 
 function makeTask(title: string, area: Area, horizon: Horizon): Task {
@@ -218,6 +211,7 @@ function makeTask(title: string, area: Area, horizon: Horizon): Task {
     kind: isErrand ? "errand" : isAdmin ? "admin" : "focus",
     lane: isErrand ? "Errand loop" : isAdmin ? "Quick wins" : area === "work" ? "Deep work" : "Personal focus",
     steps: makeSteps(title, area),
+    updatedAt: Date.now(),
   };
 }
 
@@ -254,6 +248,12 @@ export default function HomePage() {
   const [draft, setDraft] = useState("");
   const [composerOpen, setComposerOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncCode, setSyncCode] = useState("");
+  const [syncImportCode, setSyncImportCode] = useState("");
+  const [syncCapsule, setSyncCapsule] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState("Ready for a private phone-to-phone handoff.");
+  const [syncBusy, setSyncBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceMessage, setVoiceMessage] = useState("");
   const [voiceReply, setVoiceReply] = useState("Tell me what needs doing. I’ll turn it into a realistic plan on this device.");
@@ -261,6 +261,7 @@ export default function HomePage() {
   const [focusRunning, setFocusRunning] = useState(false);
   const [focusSeconds, setFocusSeconds] = useState(25 * 60);
   const recognitionRef = useRef<{ start: () => void; stop: () => void } | null>(null);
+  const syncFileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const hydration = window.setTimeout(() => {
@@ -317,13 +318,73 @@ export default function HomePage() {
   }
 
   function completeStep(taskId: string, stepId: string) {
+    // This timestamp is deliberately captured from a user action for cross-device conflict resolution.
+    // eslint-disable-next-line react-hooks/purity
+    const updatedAt = Date.now();
     setTasks((current) =>
       current.map((task) =>
         task.id === taskId
-          ? { ...task, steps: task.steps.map((step) => (step.id === stepId ? { ...step, done: !step.done } : step)) }
+          ? { ...task, updatedAt, steps: task.steps.map((step) => (step.id === stepId ? { ...step, done: !step.done, updatedAt } : step)) }
           : task,
       ),
     );
+  }
+
+  function downloadCapsule(file: File) {
+    const url = URL.createObjectURL(file);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = file.name;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  }
+
+  async function shareSyncCapsule() {
+    setSyncBusy(true);
+    setSyncStatus("Encrypting your plan on this phone…");
+    try {
+      const { capsule, code } = await createSyncCapsule(tasks);
+      const file = new File(
+        [JSON.stringify(capsule)],
+        `flowday-${new Date().toISOString().slice(0, 10)}.flowday`,
+        { type: "application/vnd.flowday.sync+json" },
+      );
+      setSyncCode(code);
+      const canShareFile = typeof navigator.share === "function" &&
+        (typeof navigator.canShare !== "function" || navigator.canShare({ files: [file] }));
+      if (canShareFile) {
+        await navigator.share({ title: "Flowday private sync", files: [file] });
+        setSyncStatus("Capsule shared. Tell the other phone the code separately, then have it import the file.");
+      } else {
+        downloadCapsule(file);
+        setSyncStatus("Capsule downloaded. Send it with Quick Share or another direct nearby transfer.");
+      }
+    } catch (error) {
+      setSyncStatus(error instanceof DOMException && error.name === "AbortError" ? "Sharing cancelled — your plan stayed on this phone." : "Could not create the capsule. Try again.");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function importSyncCapsule() {
+    if (!syncCapsule) {
+      syncFileRef.current?.click();
+      return;
+    }
+    setSyncBusy(true);
+    setSyncStatus("Unlocking and merging on this phone…");
+    try {
+      const remoteTasks = await openSyncCapsule(syncCapsule, syncImportCode);
+      const merged = mergeTasks(tasks, remoteTasks);
+      setTasks(merged);
+      setSyncCapsule(null);
+      setSyncImportCode("");
+      setSyncStatus(`Merged ${remoteTasks.length} shared tasks. Newer step changes won; nothing was uploaded.`);
+    } catch (error) {
+      setSyncStatus(error instanceof Error ? error.message : "Could not open that capsule.");
+    } finally {
+      setSyncBusy(false);
+    }
   }
 
   function listen() {
@@ -428,6 +489,7 @@ export default function HomePage() {
           <div className="mobile-brand"><span className="brand-mark"><GitBranch size={18} /></span><strong>Flowday</strong></div>
           <div className="today-label"><span className="live-dot" /> Monday, August 3</div>
           <div className="top-actions">
+            <button className="sync-button" onClick={() => setSyncOpen(true)} type="button"><Wifi size={17} /> <span>Local sync</span></button>
             <button className="voice-button" onClick={() => setVoiceOpen(true)} type="button"><Mic size={17} /> <span>Talk to Flowday</span></button>
             <button className="icon-button" aria-label="Open inbox" type="button"><Inbox size={19} /><i /></button>
           </div>
@@ -549,7 +611,7 @@ export default function HomePage() {
         <button onClick={() => setArea(area === "work" ? "personal" : "work")} type="button">{area === "work" ? <BriefcaseBusiness size={19} /> : <UserRound size={19} />}<span>{area === "work" ? "Work" : "Personal"}</span></button>
         <button className="mobile-add" onClick={() => setComposerOpen(true)} aria-label="Add a task" type="button"><Plus size={23} /></button>
         <button className={view === "pipeline" ? "active" : ""} onClick={() => setView("pipeline")} type="button"><Route size={19} /><span>Pipeline</span></button>
-        <button onClick={() => setVoiceOpen(true)} type="button"><Mic size={19} /><span>Voice</span></button>
+        <button onClick={() => setSyncOpen(true)} type="button"><Wifi size={19} /><span>Sync</span></button>
       </nav>
 
       {composerOpen && (
@@ -577,6 +639,54 @@ export default function HomePage() {
           </div>
           <div className="chat-input"><input value={voiceMessage} onChange={(event) => setVoiceMessage(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") sendVoicePlan(); }} placeholder="Or type what you need to do…" /><button onClick={sendVoicePlan} disabled={!voiceMessage.trim()} aria-label="Send task" type="button"><Send size={17} /></button></div>
           <p className="voice-footnote"><Zap size={12} /> Task decomposition runs locally; no plan is sent to an AI server.</p>
+        </div>
+      )}
+
+      {syncOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => setSyncOpen(false)}>
+          <section className="sync-modal" role="dialog" aria-modal="true" aria-labelledby="sync-title" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="modal-title">
+              <div><span><ShieldCheck size={19} /></span><div><p>NO-CLOUD DEVICE SYNC</p><h2 id="sync-title">Move your plan directly between phones</h2></div></div>
+              <button onClick={() => setSyncOpen(false)} aria-label="Close local sync" type="button"><X size={19} /></button>
+            </div>
+            <p className="sync-intro">Flowday encrypts a small capsule on this phone. Choose Quick Share or another nearby transfer; Flowday never uploads the file or the pairing code.</p>
+            <div className="sync-grid">
+              <section>
+                <span className="sync-step">1</span>
+                <h3>Send this phone’s plan</h3>
+                <p>Create an encrypted capsule and send it directly to your other phone.</p>
+                <button className="sync-action" onClick={shareSyncCapsule} disabled={syncBusy} type="button"><Share2 size={17} /> Create &amp; share capsule</button>
+                {syncCode && <div className="pairing-code"><small>PAIRING CODE</small><strong>{syncCode.slice(0, 4)} {syncCode.slice(4)}</strong><span>Read this from the screen—do not send it with the file.</span></div>}
+              </section>
+              <section>
+                <span className="sync-step">2</span>
+                <h3>Merge on this phone</h3>
+                <p>Open a capsule received from the other phone, then enter its 8-digit code.</p>
+                <input
+                  ref={syncFileRef}
+                  className="sync-file"
+                  type="file"
+                  accept=".flowday,application/vnd.flowday.sync+json,application/json"
+                  onChange={async (event) => {
+                    const file = event.target.files?.[0];
+                    if (!file) return;
+                    if (file.size > 5_000_000) {
+                      setSyncStatus("That file is too large to be a Flowday capsule.");
+                      return;
+                    }
+                    setSyncCapsule(await file.text());
+                    setSyncStatus("Capsule selected. Enter the code shown on the sending phone.");
+                    event.target.value = "";
+                  }}
+                />
+                <button className="sync-file-button" onClick={() => syncFileRef.current?.click()} type="button">{syncCapsule ? "Capsule selected ✓" : "Choose .flowday file"}</button>
+                <input className="code-input" inputMode="numeric" maxLength={8} value={syncImportCode} onChange={(event) => setSyncImportCode(event.target.value.replace(/\D/g, ""))} placeholder="8-digit code" aria-label="Pairing code" />
+                <button className="sync-action" onClick={importSyncCapsule} disabled={syncBusy || !syncCapsule || syncImportCode.length !== 8} type="button"><ShieldCheck size={17} /> Unlock &amp; merge</button>
+              </section>
+            </div>
+            <div className="sync-status"><Wifi size={16} /><span>{syncStatus}</span></div>
+            <p className="sync-roundtrip"><strong>To make both phones identical:</strong> after phone B merges, create a new capsule on B and send it back to phone A. Flowday resolves each task and step by its latest edit.</p>
+          </section>
         </div>
       )}
     </main>

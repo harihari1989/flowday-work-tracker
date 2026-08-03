@@ -2,6 +2,7 @@ package com.flowday.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -46,7 +47,9 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TaskAlt
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.Workspaces
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -94,6 +97,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -113,22 +117,26 @@ private val IndigoSoft = Color(0xFFEEF0FF)
 private val Coral = Color(0xFFED8A64)
 private val CoralSoft = Color(0xFFFFF1EB)
 private val Mint = Color(0xFF5AB8A2)
+private val MintSoft = Color(0xFFE9F7F3)
 private val Line = Color(0xFFE8E7EE)
 
 private enum class AppPage { PLAN, PIPELINE, INSIGHTS }
 
 class MainActivity : ComponentActivity() {
     private lateinit var voicePlanner: OnDeviceVoicePlanner
+    private lateinit var localPeerSync: LocalPeerSync
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         voicePlanner = OnDeviceVoicePlanner(this)
+        localPeerSync = LocalPeerSync(this)
         val repository = TaskRepository(this)
         setContent {
             FlowdayTheme {
                 FlowdayApp(
                     repository = repository,
+                    localSync = localPeerSync,
                     voiceAvailable = voicePlanner.isAvailable,
                     startVoice = { onListening, onResult, onError ->
                         voicePlanner.listen(onListening, onResult, onError)
@@ -141,6 +149,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         voicePlanner.destroy()
+        localPeerSync.close()
         super.onDestroy()
     }
 }
@@ -166,6 +175,7 @@ private fun FlowdayTheme(content: @Composable () -> Unit) {
 @Composable
 private fun FlowdayApp(
     repository: TaskRepository,
+    localSync: LocalPeerSync,
     voiceAvailable: Boolean,
     startVoice: (() -> Unit, (String) -> Unit, (String) -> Unit) -> Unit,
     stopVoice: () -> Unit,
@@ -177,14 +187,31 @@ private fun FlowdayApp(
     var page by remember { mutableStateOf(AppPage.PLAN) }
     var addOpen by remember { mutableStateOf(false) }
     var voiceOpen by remember { mutableStateOf(false) }
+    var syncOpen by remember { mutableStateOf(false) }
+    var syncCode by remember { mutableStateOf("") }
+    var syncEntry by remember { mutableStateOf("") }
+    var syncStatus by remember { mutableStateOf("Ready for a private phone-to-phone connection.") }
+    var syncPeers by remember { mutableStateOf<List<NearbyFlowdayDevice>>(emptyList()) }
+    var selectedPeer by remember { mutableStateOf<NearbyFlowdayDevice?>(null) }
     var voiceText by remember { mutableStateOf("") }
     var voiceReply by remember { mutableStateOf("Tell me what needs doing. I’ll turn it into a realistic plan entirely on this device.") }
     var listening by remember { mutableStateOf(false) }
     var pendingVoiceStart by remember { mutableStateOf(false) }
+    var pendingNearbyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     fun save(next: List<PlanTask>) {
         tasks = next
         repository.save(next)
+    }
+
+    fun mergeRemote(encoded: String) {
+        runCatching {
+            val merged = PeerMerge.merge(tasks, TaskCodec.decode(encoded))
+            save(merged)
+            syncStatus = "Sync complete — ${merged.size} tasks now include the newest edits from both phones."
+        }.onFailure {
+            syncStatus = "The other phone sent a plan this app version could not read."
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -198,6 +225,23 @@ private fun FlowdayApp(
             voiceReply = "Microphone access is off. You can type below and the planner will still run locally."
         }
         pendingVoiceStart = false
+    }
+
+    val nearbyPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = pendingNearbyAction
+        pendingNearbyAction = null
+        if (granted) action?.invoke() else syncStatus = "Nearby devices access is needed only to find the other phone on local Wi-Fi."
+    }
+
+    fun withNearbyPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+        ) {
+            action()
+        } else {
+            pendingNearbyAction = action
+            nearbyPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
     }
 
     fun beginVoice() {
@@ -218,6 +262,10 @@ private fun FlowdayApp(
         }
     }
 
+    DisposableEffect(localSync) {
+        onDispose { localSync.stopAll() }
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize().background(Canvas)) {
         val expanded = maxWidth >= 800.dp
         Row(Modifier.fillMaxSize()) {
@@ -227,7 +275,7 @@ private fun FlowdayApp(
             Scaffold(
                 modifier = Modifier.weight(1f),
                 containerColor = Canvas,
-                topBar = { AppTopBar(onVoice = ::beginVoice) },
+                topBar = { AppTopBar(onVoice = ::beginVoice, onSync = { syncOpen = true }) },
                 bottomBar = {
                     if (!expanded) {
                         MobileBar(page, onPage = { page = it }, onAdd = { addOpen = true }, onVoice = ::beginVoice)
@@ -245,10 +293,14 @@ private fun FlowdayApp(
                         onAdd = { title -> save(listOf(LocalTaskComposer.compose(title, area, horizon)) + tasks) },
                         onOpenComposer = { addOpen = true },
                         onToggleStep = { taskId, stepId ->
+                            val updatedAt = System.currentTimeMillis()
                             save(tasks.map { task ->
-                                if (task.id == taskId) task.copy(steps = task.steps.map { step ->
-                                    if (step.id == stepId) step.copy(done = !step.done) else step
-                                }) else task
+                                if (task.id == taskId) task.copy(
+                                    steps = task.steps.map { step ->
+                                        if (step.id == stepId) step.copy(done = !step.done, updatedAt = updatedAt) else step
+                                    },
+                                    updatedAt = updatedAt,
+                                ) else task
                             })
                         },
                     )
@@ -294,10 +346,65 @@ private fun FlowdayApp(
             )
         }
     }
+
+    if (syncOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { localSync.stopAll(); syncOpen = false },
+            containerColor = Paper,
+        ) {
+            LocalSyncSheet(
+                pairingCode = syncCode,
+                enteredCode = syncEntry,
+                status = syncStatus,
+                peers = syncPeers,
+                selectedPeer = selectedPeer,
+                onEnteredCode = { syncEntry = it.filter(Char::isDigit).take(8) },
+                onSelectPeer = { selectedPeer = it },
+                onHost = {
+                    withNearbyPermission {
+                        syncCode = ""
+                        syncPeers = emptyList()
+                        selectedPeer = null
+                        localSync.startHosting(
+                            payload = TaskCodec.encode(tasks),
+                            onCode = { syncCode = it },
+                            onRemotePayload = ::mergeRemote,
+                            onStatus = { syncStatus = it },
+                            onError = { syncStatus = it },
+                        )
+                    }
+                },
+                onDiscover = {
+                    withNearbyPermission {
+                        syncCode = ""
+                        syncPeers = emptyList()
+                        selectedPeer = null
+                        localSync.discover(
+                            onPeers = { syncPeers = it; if (it.size == 1) selectedPeer = it.first() },
+                            onStatus = { syncStatus = it },
+                            onError = { syncStatus = it },
+                        )
+                    }
+                },
+                onConnect = {
+                    selectedPeer?.let { peer ->
+                        localSync.connect(
+                            device = peer,
+                            pairingCode = syncEntry,
+                            payload = TaskCodec.encode(tasks),
+                            onRemotePayload = ::mergeRemote,
+                            onStatus = { syncStatus = it },
+                            onError = { syncStatus = it },
+                        )
+                    }
+                },
+            )
+        }
+    }
 }
 
 @Composable
-private fun AppTopBar(onVoice: () -> Unit) {
+private fun AppTopBar(onVoice: () -> Unit, onSync: () -> Unit) {
     Surface(color = Paper, shadowElevation = 0.dp) {
         Row(
             Modifier.fillMaxWidth().height(68.dp).padding(horizontal = 18.dp),
@@ -307,6 +414,11 @@ private fun AppTopBar(onVoice: () -> Unit) {
             Spacer(Modifier.width(9.dp))
             Text("Flowday", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Spacer(Modifier.weight(1f))
+            IconButton(
+                onClick = onSync,
+                modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(MintSoft),
+            ) { Icon(Icons.Rounded.Sync, "Local phone sync", tint = Mint, modifier = Modifier.size(20.dp)) }
+            Spacer(Modifier.width(8.dp))
             AssistChip(
                 onClick = onVoice,
                 label = { Text("Plan by voice", fontSize = 12.sp) },
@@ -314,6 +426,140 @@ private fun AppTopBar(onVoice: () -> Unit) {
                 colors = AssistChipDefaults.assistChipColors(containerColor = Paper, labelColor = Muted, leadingIconContentColor = Indigo),
                 border = AssistChipDefaults.assistChipBorder(enabled = true, borderColor = Line),
             )
+        }
+    }
+}
+
+@Composable
+private fun LocalSyncSheet(
+    pairingCode: String,
+    enteredCode: String,
+    status: String,
+    peers: List<NearbyFlowdayDevice>,
+    selectedPeer: NearbyFlowdayDevice?,
+    onEnteredCode: (String) -> Unit,
+    onSelectPeer: (NearbyFlowdayDevice) -> Unit,
+    onHost: () -> Unit,
+    onDiscover: () -> Unit,
+    onConnect: () -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(bottom = 42.dp),
+        verticalArrangement = Arrangement.spacedBy(13.dp),
+    ) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(43.dp).clip(RoundedCornerShape(13.dp)).background(MintSoft), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Sync, null, tint = Mint)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text("LOCAL-ONLY SYNC", color = Mint, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    Text("Pair two Flowday phones", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        item {
+            Text(
+                "The phones find each other only on the same Wi-Fi, create a one-time encrypted connection, exchange plans directly, then merge the newest task and step edits. No account or outside server is used.",
+                color = Muted,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+            )
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Button(
+                    onClick = onHost,
+                    modifier = Modifier.weight(1f).height(47.dp),
+                    shape = RoundedCornerShape(13.dp),
+                ) {
+                    Icon(Icons.Rounded.Wifi, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text("Share this phone", fontSize = 11.sp)
+                }
+                Button(
+                    onClick = onDiscover,
+                    modifier = Modifier.weight(1f).height(47.dp),
+                    shape = RoundedCornerShape(13.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = IndigoSoft, contentColor = IndigoDark),
+                ) {
+                    Icon(Icons.Rounded.Sync, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text("Find nearby phone", fontSize = 11.sp)
+                }
+            }
+        }
+        if (pairingCode.isNotBlank()) {
+            item {
+                Surface(color = IndigoSoft, shape = RoundedCornerShape(15.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(17.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("ONE-TIME PAIRING CODE", color = Indigo, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                        Text(
+                            pairingCode.chunked(4).joinToString(" "),
+                            modifier = Modifier.padding(vertical = 7.dp),
+                            fontSize = 30.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 2.sp,
+                        )
+                        Text("Read this code from the screen of this phone. It is never advertised on the network.", color = Muted, fontSize = 10.sp)
+                    }
+                }
+            }
+        }
+        if (peers.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("NEARBY FLOWDAY PHONES", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    peers.forEach { peer ->
+                        FilterChip(
+                            selected = selectedPeer?.id == peer.id,
+                            onClick = { onSelectPeer(peer) },
+                            label = { Text(peer.name.ifBlank { "Flowday phone" }) },
+                            leadingIcon = { Icon(Icons.Rounded.Wifi, null, Modifier.size(17.dp)) },
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = IndigoSoft, selectedLabelColor = IndigoDark),
+                        )
+                    }
+                }
+            }
+            item {
+                OutlinedTextField(
+                    value = enteredCode,
+                    onValueChange = onEnteredCode,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("8-digit code shown on the other phone") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (enteredCode.length == 8 && selectedPeer != null) onConnect() }),
+                    shape = RoundedCornerShape(13.dp),
+                )
+            }
+            item {
+                Button(
+                    onClick = onConnect,
+                    enabled = selectedPeer != null && enteredCode.length == 8,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(13.dp),
+                ) {
+                    Icon(Icons.Rounded.Sync, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Connect, exchange & merge")
+                }
+            }
+        }
+        item { HorizontalDivider(color = Line) }
+        item {
+            Surface(color = Color(0xFFF1F2F8), shape = RoundedCornerShape(13.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.Top) {
+                    Icon(Icons.Rounded.Wifi, null, tint = Indigo, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(9.dp))
+                    Text(status, color = Color(0xFF5E6278), fontSize = 11.sp, lineHeight = 16.sp)
+                }
+            }
+        }
+        item {
+            Text("Privacy design: local discovery reveals only a temporary Flowday device name. An ephemeral ECDH secret and PBKDF2-stretched code protect AES-GCM task data, and the socket closes after one exchange.", color = Muted, fontSize = 9.sp, lineHeight = 14.sp)
         }
     }
 }
