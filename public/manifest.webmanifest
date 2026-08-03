@@ -1,0 +1,22 @@
+{
+  "name": "Flowday — Make time feel clear",
+  "short_name": "Flowday",
+  "description": "A local-first planner that composes outcomes into calm, actionable steps.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f7f9",
+  "theme_color": "#5c67d9",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/flowday-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/flowday-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
